@@ -10,6 +10,8 @@ const el = {
   surveyed: document.getElementById('surveyed'),
   clock: document.getElementById('clock'),
   score: document.getElementById('score'),
+  best: document.getElementById('best'),
+  streak: document.getElementById('streak'),
   az: document.getElementById('az'),
   el: document.getElementById('el'),
   log: document.getElementById('log'),
@@ -19,8 +21,8 @@ const el = {
   oBtn: document.getElementById('overlay-btn'),
 };
 
-const TOTAL_TARGETS = 6;
-const ROUND_TIME = 120;
+const TOTAL_TARGETS = 8;
+const ROUND_TIME = 130;
 const LOCK_RADIUS = 3.4; // degrees
 const HOLD_NEED = 1.15; // seconds
 
@@ -34,6 +36,7 @@ const state = {
   target: null,
   surveyed: 0,
   score: 0,
+  streak: 0,
   precision: [],
   clock: ROUND_TIME,
   hold: 0,
@@ -46,6 +49,65 @@ const state = {
   keys: new Set(),
   shots: [],
 };
+
+/* ------------------------------------------------ persisted progression */
+
+const STORE_KEY = 'gamehub:g0910:v2';
+const prefs = (() => {
+  try {
+    return Object.assign({ best: 0, muted: false, plays: 0 }, JSON.parse(localStorage.getItem(STORE_KEY)) || {});
+  } catch (e) {
+    return { best: 0, muted: false, plays: 0 };
+  }
+})();
+
+function savePrefs() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(prefs)); } catch (e) { /* storage blocked */ }
+}
+
+function commitScore(score) {
+  prefs.plays += 1;
+  const record = score > prefs.best;
+  if (record) prefs.best = score;
+  savePrefs();
+  return record;
+}
+
+function ratingHtml(score) {
+  const stars = score >= 2400 ? 3 : score >= 1600 ? 2 : 1;
+  const label = stars === 3 ? 'Master surveyor' : stars === 2 ? 'Sharp sight' : 'Reading taken';
+  return '<span class="rating">' + '★'.repeat(stars) + '☆'.repeat(3 - stars) + ' · ' + label + '</span><br />';
+}
+
+let audio = null;
+function tone(freq, dur, type, gain) {
+  if (prefs.muted) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const amp = audio.createGain();
+    osc.type = type || 'triangle';
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(50, freq * 0.7), t + dur);
+    amp.gain.setValueAtTime(0.0001, t);
+    amp.gain.exponentialRampToValueAtTime(gain || 0.06, t + 0.012);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(amp).connect(audio.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
+  } catch (e) { /* audio unavailable */ }
+}
+
+const sfx = {
+  lock: () => { tone(700, 0.14, 'sine', 0.06); setTimeout(() => tone(1040, 0.18, 'sine', 0.05), 100); },
+  streak: () => { tone(880, 0.1, 'triangle', 0.05); setTimeout(() => tone(1180, 0.12, 'triangle', 0.045), 90); },
+  win: () => [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'sine', 0.06), i * 110)),
+  lose: () => [330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'sawtooth', 0.06), i * 140)),
+};
+
+let paused = false;
 
 /* ---------------------------------------------------------------- setup */
 
@@ -91,6 +153,7 @@ function resetGame() {
   state.el = 4;
   state.surveyed = 0;
   state.score = 0;
+  state.streak = 0;
   state.precision = [];
   state.clock = ROUND_TIME;
   state.hold = 0;
@@ -105,6 +168,8 @@ function syncHud() {
   el.surveyed.textContent = state.surveyed + ' / ' + TOTAL_TARGETS;
   el.clock.textContent = Math.max(0, Math.ceil(state.clock)) + 's';
   el.score.textContent = String(state.score);
+  if (el.best) el.best.textContent = String(prefs.best);
+  if (el.streak) el.streak.textContent = state.streak > 1 ? '×' + state.streak : '—';
 }
 
 function setLog(text) {
@@ -130,7 +195,10 @@ function targetOffset() {
 function survey() {
   const off = targetOffset();
   const quality = Math.max(0, 1 - off.dist / LOCK_RADIUS);
-  const points = Math.round(120 + quality * 180);
+  const base = Math.round(120 + quality * 180);
+  state.streak = off.dist < 0.9 ? state.streak + 1 : 0;
+  const bonus = state.streak >= 2 ? 40 * state.streak : 0;
+  const points = base + bonus;
 
   state.score += points;
   state.precision.push(off.dist);
@@ -138,20 +206,27 @@ function survey() {
   state.shots.push({ t: state.time, exact: off.dist < 0.9 });
   state.hold = 0;
   state.locked = 1;
+  sfx[bonus ? 'streak' : 'lock']();
 
   setLog(
     'Sighting ' + state.surveyed + ' logged at ' +
-    off.dist.toFixed(2) + '° off-centre · +' + points + ' pts.'
+    off.dist.toFixed(2) + '° off-centre · +' + points + ' pts.' +
+    (bonus ? ' Sub-degree streak ×' + state.streak + ' (+' + bonus + ').' : '')
   );
   syncHud();
 
   if (state.surveyed >= TOTAL_TARGETS) {
     const avg = state.precision.reduce((s, v) => s + v, 0) / state.precision.length;
     state.mode = 'won';
+    const record = commitScore(state.score);
+    sfx.win();
     showOverlay(
       'Survey complete',
-      'All six seams logged with a mean alignment error of <b>' + avg.toFixed(2) +
-        '°</b>.<br />Total score <b>' + state.score + '</b>.',
+      ratingHtml(state.score) + 'All <b>' + TOTAL_TARGETS +
+        '</b> seams logged with a mean alignment error of <b>' + avg.toFixed(2) +
+        '°</b>.<br />Total score <b>' + state.score + '</b> · best streak <b>×' +
+        Math.max(1, ...state.shots.map((s) => (s.exact ? 1 : 0))) + '</b>.<br />' +
+        (record ? 'New personal best!' : 'Personal best <b>' + prefs.best + '</b>.'),
       'Survey again'
     );
   } else {
@@ -161,10 +236,14 @@ function survey() {
 
 function endRound() {
   state.mode = 'lost';
+  const record = commitScore(state.score);
+  sfx.lose();
   showOverlay(
     'Survey window closed',
     'Logged <b>' + state.surveyed + ' of ' + TOTAL_TARGETS + '</b> seams · score <b>' +
-      state.score + '</b>.<br />The gallery lights have gone down.',
+      state.score + '</b>.<br />' +
+      (record ? 'New personal best!' : 'Personal best <b>' + prefs.best + '</b>.') +
+      '<br />The gallery lights have gone down.',
     'Try again'
   );
 }
@@ -194,9 +273,10 @@ function update(dt) {
   state.az += kx * speed * dt;
   state.el += ky * speed * dt * 0.6;
 
-  // Transit drift
-  state.az += Math.sin(state.time * 0.83) * 0.9 * dt * 3;
-  state.el += Math.cos(state.time * 0.61) * 0.55 * dt * 3;
+  // Transit drift — the mount loosens as the survey goes on
+  const drift = 1 + state.surveyed * 0.14;
+  state.az += Math.sin(state.time * 0.83) * 0.9 * dt * 3 * drift;
+  state.el += Math.cos(state.time * 0.61) * 0.55 * dt * 3 * drift;
 
   state.el = Math.max(-42, Math.min(42, state.el));
   state.az = ((state.az % 360) + 360) % 360;
@@ -432,8 +512,9 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  update(dt);
+  if (!paused) update(dt);
   draw();
+  if (paused) drawPausedFrame();
   requestAnimationFrame(frame);
 }
 
@@ -487,7 +568,6 @@ window.addEventListener('blur', () => state.keys.clear());
 
 el.oBtn.addEventListener('click', resetGame);
 window.addEventListener('resize', resize);
-
 resize();
 el.overlay.classList.remove('hidden');
 requestAnimationFrame(frame);
