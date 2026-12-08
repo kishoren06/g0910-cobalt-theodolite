@@ -36,7 +36,11 @@ const state = {
   target: null,
   surveyed: 0,
   score: 0,
+  shake: 0,
+  parts: [],
+  floats: [],
   streak: 0,
+  freeze: 0,
   precision: [],
   clock: ROUND_TIME,
   hold: 0,
@@ -158,6 +162,8 @@ function resetGame() {
   state.clock = ROUND_TIME;
   state.hold = 0;
   state.shots = [];
+  state.parts = [];
+  state.floats = [];
   spawnTarget();
   syncHud();
   setLog('Swing the transit until a cobalt seam sits on the crosshair.');
@@ -201,6 +207,11 @@ function survey() {
   const points = base + bonus;
 
   state.score += points;
+  state.shake = 10;
+  state.freeze = 0.05;
+  burst(W / 2, H / 2, '#d9b46a', 16, 220);
+  state.floats.push({ x: W / 2, y: H / 2 - 30, text: '+' + points, life: 0.9, max: 0.9, color: '#d9b46a', vy: -60 });
+  if (bonus) state.floats.push({ x: W / 2, y: H / 2 - 50, text: '+streak x' + state.streak, life: 0.9, max: 0.9, color: '#9ef7d2', vy: -60 });
   state.precision.push(off.dist);
   state.surveyed += 1;
   state.shots.push({ t: state.time, exact: off.dist < 0.9 });
@@ -220,6 +231,10 @@ function survey() {
     state.mode = 'won';
     const record = commitScore(state.score);
     sfx.win();
+    state.shake = 14;
+    state.freeze = 0.1;
+    burst(W / 2, H / 2, '#d9b46a', 26, 260);
+    state.floats.push({ x: W / 2, y: H / 2 - 30, text: 'COMPLETE', life: 1.0, max: 1.0, color: '#d9b46a', vy: -60 });
     showOverlay(
       'Survey complete',
       ratingHtml(state.score) + 'All <b>' + TOTAL_TARGETS +
@@ -236,6 +251,9 @@ function survey() {
 
 function endRound() {
   state.mode = 'lost';
+  state.shake = 16;
+  state.freeze = 0.12;
+  burst(W / 2, H / 2, '#ff6b6b', 22, 240);
   const record = commitScore(state.score);
   sfx.lose();
   showOverlay(
@@ -249,7 +267,12 @@ function endRound() {
 }
 
 function update(dt) {
+  if (state.freeze > 0) { state.freeze = Math.max(0, state.freeze - dt); return; }
   state.time += dt;
+  for (const p of state.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 380 * dt; p.life -= dt; }
+  state.parts = state.parts.filter((p) => p.life > 0);
+  for (const f of state.floats) { f.y += f.vy * dt; f.vy += 40 * dt; f.life -= dt; }
+  state.floats = state.floats.filter((f) => f.life > 0);
   state.locked = Math.max(0, state.locked - dt * 2);
 
   if (state.mode !== 'playing') return;
@@ -494,7 +517,19 @@ function drawScope() {
   ctx.stroke();
 }
 
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = speed * (0.4 + Math.random() * 0.6);
+    state.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, size: 1.5 + Math.random() * 2.5, color, life: 0.5 + Math.random() * 0.3, max: 0.8 });
+  }
+}
+
 function draw() {
+
+  state.shake = Math.max(0, (state.shake||0) - 0.6);
+  ctx.save();
+  if (state.shake > 0.3) ctx.translate((Math.random()-0.5)*state.shake, (Math.random()-0.5)*state.shake);
   const scale = pxPerDegree();
   drawWorld(scale);
   drawTarget(scale);
@@ -504,6 +539,24 @@ function draw() {
     ctx.fillStyle = 'rgba(217, 180, 106, ' + state.locked * 0.18 + ')';
     ctx.fillRect(0, 0, W, H);
   }
+  for (const p of state.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const f of state.floats) {
+    const a = Math.max(0, f.life / f.max);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.color;
+    ctx.font = '700 18px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
 }
 
 /* ----------------------------------------------------------------- loop */
@@ -631,3 +684,33 @@ window.addEventListener('keydown', (e) => {
 });
 
 paintControls();
+
+/* ---------------------------------------------------- Tier 1: pause on blur */
+document.addEventListener('visibilitychange', () => { if (document.hidden && typeof paused !== 'undefined' && !paused && typeof togglePause === 'function') togglePause(); });
+window.addEventListener('blur', () => { if (typeof paused !== 'undefined' && !paused && typeof togglePause === 'function') togglePause(); });
+
+/* ---------------------------------------------------- Tier 1: touch controls wiring */
+(function wireTouchControls() {
+  const buttons = document.querySelectorAll('.touch-controls button[data-code]');
+  if (!buttons.length) return;
+  buttons.forEach((btn) => {
+    const code = btn.getAttribute('data-code');
+    const key = code === 'Space' ? ' ' : code.replace('Digit', '');
+    const fire = (type) => {
+      const ev = new KeyboardEvent(type, { code, key, bubbles: true });
+      window.dispatchEvent(ev);
+      if (type === 'keydown' && ['Space'].includes(code)) {
+        // also click primary overlay button if present
+        const ob = document.getElementById('overlay-btn');
+        if (ob && !ob.disabled) ob.click();
+      }
+    };
+    btn.addEventListener('touchstart', (e) => { e.preventDefault(); fire('keydown'); btn.classList.add('is-on'); }, { passive: false });
+    btn.addEventListener('touchend', (e) => { e.preventDefault(); fire('keyup'); btn.classList.remove('is-on'); }, { passive: false });
+    btn.addEventListener('touchcancel', () => { fire('keyup'); btn.classList.remove('is-on'); });
+    // mouse fallback for testing
+    btn.addEventListener('mousedown', (e) => { e.preventDefault(); fire('keydown'); });
+    btn.addEventListener('mouseup', () => fire('keyup'));
+    btn.addEventListener('mouseleave', () => fire('keyup'));
+  });
+})();
